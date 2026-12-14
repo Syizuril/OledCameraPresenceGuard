@@ -1,0 +1,17 @@
+# Build outputs
+app/
+src/OledPresenceGuard/bin/
+src/OledPresenceGuard/obj/
+
+# Visual Studio & C++ intermediates
+*.pdb
+*.obj
+*.o
+*.user
+*.suo
+.vs/
+
+# OS & temporary files
+Thumbs.db
+desktop.ini
+*.log
