@@ -91,8 +91,10 @@ bool ParseJsonString(const std::string& json, size_t& pos, std::string& out) {
                 case 't': out += '\t'; break;
                 case 'u':
                     if (pos + 4 <= json.size()) {
-                        unsigned int code = 0;
-                        if (std::sscanf(json.substr(pos, 4).c_str(), "%x", &code) == 1) {
+                        std::string hex = json.substr(pos, 4);
+                        char* endPtr = nullptr;
+                        unsigned long code = std::strtoul(hex.c_str(), &endPtr, 16);
+                        if (endPtr && endPtr != hex.c_str()) {
                             if (code < 0x80) {
                                 out += static_cast<char>(code);
                             } else {

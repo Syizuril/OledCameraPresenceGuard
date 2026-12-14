@@ -1,0 +1,8 @@
+* text=auto
+
+# Windows scripts must stay CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary ONNX model weights
+*.onnx binary

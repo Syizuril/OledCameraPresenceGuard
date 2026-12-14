@@ -1,0 +1,55 @@
+name: Build Windows x64
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Build UI helper and Native C++ binaries
+        shell: cmd
+        run: build_all.bat
+
+      - name: Verify build outputs
+        shell: pwsh
+        run: |
+          $required = @(
+            "app\OledPresenceGuard.exe",
+            "app\OledPresenceScanner.exe",
+            "app\onnxruntime.dll",
+            "app\models\face_detection_yunet_2023mar.onnx",
+            "app\models\object_detection_nanodet_2022nov.onnx",
+            "app\ui\OledPresenceGuardUI.exe"
+          )
+          foreach ($file in $required) {
+            if (-not (Test-Path $file)) {
+              Write-Error "Missing expected build output: $file"
+              exit 1
+            }
+          }
+          Write-Host "All required binaries and models verified."
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OledCameraPresenceGuard-win-x64
+          path: |
+            app\
+            run.bat
+            LICENSE
+            README.md
+          if-no-files-found: error
