@@ -15,7 +15,8 @@ uint64_t GetMouseKeyboardIdleMs();
 uint64_t GetEffectiveIdleMs();
 uint64_t GetEffectiveIdleMs(int idleThresholdSeconds);
 
-bool IsWebcamInUseByOtherApp();
+bool IsWebcamInUseByOtherApp(std::wstring* outAppName = nullptr);
+bool QuerySensorActivityMonitor(bool excludeSelf, std::wstring* outAppName, std::string* outDiag);
 bool IsMicrophoneInUseByOtherApp();
 bool TryGetDefaultMicPeak(float& outPeak, std::string& outDiag);
 

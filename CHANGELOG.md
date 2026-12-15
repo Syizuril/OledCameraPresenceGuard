@@ -4,6 +4,13 @@ All notable changes to **OledCameraPresenceGuard** will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.1] - 2026-12-15
+
+### Fixed
+- **Live Webcam Detection on Windows 11 26H2 (`IMFSensorActivityMonitor`):** Replaced sole reliance on `ConsentStore\webcam` (which stopped updating `NonPackaged` entries on newer Windows 11 builds) with Media Foundation's `IMFSensorActivityMonitor` (lazily loaded on idle checks, `0` extra DLLs while `Active`), reliably detecting active webcam streaming/control by browsers (`msedge.exe`, `chrome.exe`), OBS, or Insta360 Link Controller.
+- **Insta360 Link Controller DeskView Protection:** Skips `AutoCenterGimbalOnCheck` whenever `Insta360 Link Controller.exe` or another camera consumer is active so DeskView / Whiteboard / Overhead modes are never overridden.
+- **OLED Dimmer Scheduling:** Fixed `Active` loop adaptive sleep and early dimmer evaluation so `EnableLiveDimmer` activates reliably at `DimmerIdleSeconds` even when shorter than `IdleBeforeCheckSeconds`.
+
 ## [1.0.0] - 2026-12-15
 
 ### Added

@@ -1170,6 +1170,11 @@ GimbalInfo RecenterAndSettleGimbal(IAMCameraControl* camCtrl, IMFSourceReader* r
         return gimbal;
     }
 
+    // Never override gimbal when Insta360 Link Controller (e.g. DeskView) or another app is active
+    if (IsAnyWhitelistedProcessRunning(L"Insta360 Link Controller") || IsWebcamInUseByOtherApp()) {
+        return gimbal;
+    }
+
     // Wake stream by pulling 1 initial sample or waiting 250ms for firmware restore
     DWORD streamIdx = 0, flags = 0;
     LONGLONG ts = 0;
@@ -1480,6 +1485,55 @@ int RunSelfTest() {
     return out.success ? 0 : 3;
 }
 
+int RunHoldCameraTest(int holdMs) {
+    AppSettings settings = AppSettings::Load();
+    std::vector<CameraDevice> cams = EnumerateCameras();
+    int idx = PickCameraIndex(cams, settings.preferredCameraId);
+    if (idx < 0) {
+        std::cerr << "No camera found\n";
+        return 1;
+    }
+
+    IMFMediaSource* source = OpenMediaSourceById(cams[static_cast<size_t>(idx)].id);
+    if (!source) {
+        std::cerr << "Failed to open media source\n";
+        return 2;
+    }
+
+    IMFAttributes* attrs = nullptr;
+    IMFSourceReader* reader = nullptr;
+    if (SUCCEEDED(MFCreateAttributes(&attrs, 1)) && attrs) {
+        attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    }
+    HRESULT hr = MFCreateSourceReaderFromMediaSource(source, attrs, &reader);
+    if (attrs) attrs->Release();
+    if (FAILED(hr) || !reader) {
+        source->Shutdown();
+        source->Release();
+        return 3;
+    }
+
+    UINT32 w = 0, h = 0;
+    std::string fmt;
+    ConfigureLowestValidFormat(reader, w, h, fmt);
+
+    ULONGLONG start = GetTickCount64();
+    while ((GetTickCount64() - start) < static_cast<ULONGLONG>(holdMs)) {
+        DWORD streamIdx = 0, flags = 0;
+        LONGLONG ts = 0;
+        IMFSample* sample = nullptr;
+        if (SUCCEEDED(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, &sample)) && sample) {
+            sample->Release();
+        }
+        Sleep(30);
+    }
+
+    reader->Release();
+    source->Shutdown();
+    source->Release();
+    return 0;
+}
+
 int RunDaemon() {
     AppSettings settings = AppSettings::Load();
     NativeDetector detector;
@@ -1545,6 +1599,10 @@ int wmain(int argc, wchar_t** argv) {
         exitCode = RunDaemon();
     } else if (argc > 1 && _wcsicmp(argv[1], L"--self-test") == 0) {
         exitCode = RunSelfTest();
+    } else if (argc > 2 && _wcsicmp(argv[1], L"--hold-camera-test") == 0) {
+        int holdMs = _wtoi(argv[2]);
+        if (holdMs < 500) holdMs = 3000;
+        exitCode = RunHoldCameraTest(holdMs);
     } else if (argc > 2 && _wcsicmp(argv[1], L"--test-image") == 0) {
         bool cropPreview = false;
         for (int i = 3; i < argc; ++i) {

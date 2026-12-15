@@ -2,6 +2,8 @@
 
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
+#include <mfapi.h>
+#include <mfidl.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
 
@@ -100,20 +102,176 @@ bool ContainsInsensitive(const std::wstring& value, const std::wstring& needle) 
     return ToLowerWide(value).find(ToLowerWide(needle)) != std::wstring::npos;
 }
 
-bool IsSelfConsentSubkey(const std::wstring& subKeyName) {
+bool IsSelfProcessName(const std::wstring& nameOrPath) {
     static const wchar_t* kSelfNames[] = {
         L"OledPresenceGuard.exe",
         L"OledPresenceScanner.exe",
         L"OledPresenceGuardUI.exe"
     };
     for (const wchar_t* selfName : kSelfNames) {
-        if (EndsWithInsensitive(subKeyName, selfName) ||
-            ContainsInsensitive(subKeyName, std::wstring(L"#") + selfName)) {
+        if (EndsWithInsensitive(nameOrPath, selfName) ||
+            ContainsInsensitive(nameOrPath, std::wstring(L"#") + selfName) ||
+            ContainsInsensitive(nameOrPath, std::wstring(L"\\") + selfName)) {
             return true;
         }
     }
     return false;
 }
+
+bool IsSelfConsentSubkey(const std::wstring& subKeyName) {
+    return IsSelfProcessName(subKeyName);
+}
+
+std::wstring GetProcessExeNameByPid(DWORD pid) {
+    wchar_t buf[64];
+    std::swprintf(buf, 64, L"PID %lu", static_cast<unsigned long>(pid));
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) {
+        return buf;
+    }
+    wchar_t path[MAX_PATH * 2]{};
+    DWORD len = static_cast<DWORD>(std::size(path));
+    std::wstring result = buf;
+    if (QueryFullProcessImageNameW(hProc, 0, path, &len) && len > 0) {
+        std::wstring full(path, len);
+        size_t slash = full.find_last_of(L"\\/");
+        result = (slash == std::wstring::npos) ? full : full.substr(slash + 1);
+    }
+    CloseHandle(hProc);
+    return result;
+}
+
+class SensorActivityCallback final : public IMFSensorActivitiesReportCallback {
+public:
+    SensorActivityCallback(bool excludeSelf, HANDLE doneEvent)
+        : excludeSelf_(excludeSelf), doneEvent_(doneEvent), selfPid_(GetCurrentProcessId()) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFSensorActivitiesReportCallback)) {
+            *ppvObject = static_cast<IMFSensorActivitiesReportCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&refCount_));
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG ref = InterlockedDecrement(&refCount_);
+        if (ref == 0) {
+            delete this;
+            return 0;
+        }
+        return static_cast<ULONG>(ref);
+    }
+
+    HRESULT STDMETHODCALLTYPE OnActivitiesReport(IMFSensorActivitiesReport* pReport) override {
+        if (!pReport) {
+            SetEvent(doneEvent_);
+            return S_OK;
+        }
+
+        ULONG reportCount = 0;
+        if (SUCCEEDED(pReport->GetCount(&reportCount))) {
+            std::wstring localApp;
+            bool localFound = false;
+            int localTotalEntries = 0;
+
+            for (ULONG i = 0; i < reportCount; ++i) {
+                IMFSensorActivityReport* sensorReport = nullptr;
+                if (FAILED(pReport->GetActivityReport(i, &sensorReport)) || !sensorReport) {
+                    continue;
+                }
+
+                ULONG procCount = 0;
+                if (SUCCEEDED(sensorReport->GetProcessCount(&procCount))) {
+                    for (ULONG j = 0; j < procCount; ++j) {
+                        IMFSensorProcessActivity* procAct = nullptr;
+                        if (FAILED(sensorReport->GetProcessActivity(j, &procAct)) || !procAct) {
+                            continue;
+                        }
+
+                        ULONG pid = 0;
+                        BOOL streaming = FALSE;
+                        MFSensorDeviceMode mode = MFSensorDeviceMode_Controller;
+                        procAct->GetProcessId(&pid);
+                        procAct->GetStreamingState(&streaming);
+                        procAct->GetStreamingMode(&mode);
+                        procAct->Release();
+
+                        ++localTotalEntries;
+                        if (!streaming && mode != MFSensorDeviceMode_Controller) {
+                            continue;
+                        }
+
+                        std::wstring exeName = GetProcessExeNameByPid(pid);
+                        if (excludeSelf_ && (pid == selfPid_ || IsSelfProcessName(exeName))) {
+                            continue;
+                        }
+
+                        if (!localFound) {
+                            localFound = true;
+                            localApp = exeName;
+                        }
+                    }
+                }
+                sensorReport->Release();
+            }
+
+            EnterCriticalSection(&cs_);
+            if (localFound) {
+                foundActive_ = true;
+                activeApp_ = localApp;
+            }
+            totalEntries_ += localTotalEntries;
+            reportCountSeen_ += static_cast<int>(reportCount);
+            callbacksSeen_++;
+            LeaveCriticalSection(&cs_);
+
+            if (localFound) {
+                SetEvent(doneEvent_);
+            }
+        }
+        return S_OK;
+    }
+
+    bool InitLock() {
+        InitializeCriticalSection(&cs_);
+        return true;
+    }
+
+    ~SensorActivityCallback() {
+        DeleteCriticalSection(&cs_);
+    }
+
+    bool GetResult(std::wstring& outApp, int& outReports, int& outEntries, int& outCallbacks) {
+        EnterCriticalSection(&cs_);
+        bool res = foundActive_;
+        outApp = activeApp_;
+        outReports = reportCountSeen_;
+        outEntries = totalEntries_;
+        outCallbacks = callbacksSeen_;
+        LeaveCriticalSection(&cs_);
+        return res;
+    }
+
+private:
+    volatile LONG refCount_ = 1;
+    bool excludeSelf_;
+    HANDLE doneEvent_;
+    DWORD selfPid_;
+    CRITICAL_SECTION cs_{};
+    bool foundActive_ = false;
+    std::wstring activeApp_;
+    int reportCountSeen_ = 0;
+    int totalEntries_ = 0;
+    int callbacksSeen_ = 0;
+};
 
 bool HasActiveConsentSubkey(HKEY parentKey) {
     DWORD index = 0;
@@ -149,21 +307,27 @@ bool HasActiveConsentSubkey(HKEY parentKey) {
 }
 
 bool IsConsentDeviceInUseByOtherApp(const wchar_t* subPath) {
-    HKEY root = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, subPath, 0, KEY_READ, &root) != ERROR_SUCCESS) {
-        return false;
-    }
+    const HKEY hives[2] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
+    for (HKEY hive : hives) {
+        HKEY root = nullptr;
+        if (RegOpenKeyExW(hive, subPath, 0, KEY_READ, &root) != ERROR_SUCCESS) {
+            continue;
+        }
 
-    bool inUse = HasActiveConsentSubkey(root);
-    if (!inUse) {
-        HKEY nonPackaged = nullptr;
-        if (RegOpenKeyExW(root, L"NonPackaged", 0, KEY_READ, &nonPackaged) == ERROR_SUCCESS) {
-            inUse = HasActiveConsentSubkey(nonPackaged);
-            RegCloseKey(nonPackaged);
+        bool inUse = HasActiveConsentSubkey(root);
+        if (!inUse) {
+            HKEY nonPackaged = nullptr;
+            if (RegOpenKeyExW(root, L"NonPackaged", 0, KEY_READ, &nonPackaged) == ERROR_SUCCESS) {
+                inUse = HasActiveConsentSubkey(nonPackaged);
+                RegCloseKey(nonPackaged);
+            }
+        }
+        RegCloseKey(root);
+        if (inUse) {
+            return true;
         }
     }
-    RegCloseKey(root);
-    return inUse;
+    return false;
 }
 
 }  // namespace
@@ -214,9 +378,90 @@ uint64_t GetEffectiveIdleMs(int idleThresholdSeconds) {
     return GetEffectiveIdleMs();
 }
 
-bool IsWebcamInUseByOtherApp() {
-    return IsConsentDeviceInUseByOtherApp(
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam");
+bool QuerySensorActivityMonitor(bool excludeSelf, std::wstring* outAppName, std::string* outDiag) {
+    using FnMFStartup = HRESULT(WINAPI*)(ULONG, DWORD);
+    using FnMFShutdown = HRESULT(WINAPI*)();
+    using FnMFCreateSensorActivityMonitor = HRESULT(WINAPI*)(IMFSensorActivitiesReportCallback*, IMFSensorActivityMonitor**);
+
+    static HMODULE hMfPlat = LoadLibraryW(L"mfplat.dll");
+    static HMODULE hMfSensor = LoadLibraryW(L"mfsensorgroup.dll");
+    static FnMFStartup fnStartup = hMfPlat ? reinterpret_cast<FnMFStartup>(GetProcAddress(hMfPlat, "MFStartup")) : nullptr;
+    static FnMFShutdown fnShutdown = hMfPlat ? reinterpret_cast<FnMFShutdown>(GetProcAddress(hMfPlat, "MFShutdown")) : nullptr;
+    static FnMFCreateSensorActivityMonitor fnCreateMonitor =
+        hMfSensor ? reinterpret_cast<FnMFCreateSensorActivityMonitor>(GetProcAddress(hMfSensor, "MFCreateSensorActivityMonitor")) : nullptr;
+
+    if (!fnCreateMonitor) {
+        if (outDiag) *outDiag = "MFCreateSensorActivityMonitor unavailable";
+        return false;
+    }
+
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool needCoUninit = SUCCEEDED(coHr);
+    bool mfStarted = fnStartup ? SUCCEEDED(fnStartup(MF_VERSION, MFSTARTUP_NOSOCKET)) : false;
+
+    HANDLE doneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!doneEvent) {
+        if (mfStarted && fnShutdown) fnShutdown();
+        if (needCoUninit) CoUninitialize();
+        if (outDiag) *outDiag = "CreateEvent failed";
+        return false;
+    }
+
+    auto* callback = new SensorActivityCallback(excludeSelf, doneEvent);
+    callback->InitLock();
+
+    IMFSensorActivityMonitor* monitor = nullptr;
+    bool active = false;
+    HRESULT hr = fnCreateMonitor(callback, &monitor);
+    if (SUCCEEDED(hr) && monitor) {
+        HRESULT hrStart = monitor->Start();
+        if (SUCCEEDED(hrStart)) {
+            WaitForSingleObject(doneEvent, 600);
+            monitor->Stop();
+
+            std::wstring foundApp;
+            int reports = 0, entries = 0, callbacks = 0;
+            active = callback->GetResult(foundApp, reports, entries, callbacks);
+            if (active && outAppName) {
+                *outAppName = foundApp;
+            }
+            if (outDiag) {
+                char buf[128];
+                std::snprintf(buf, sizeof(buf), "ok(cb=%d,reports=%d,entries=%d)", callbacks, reports, entries);
+                *outDiag = buf;
+            }
+        } else if (outDiag) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "Start failed: 0x%08X", static_cast<unsigned int>(hrStart));
+            *outDiag = buf;
+        }
+        monitor->Release();
+    } else if (outDiag) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "Create failed: 0x%08X", static_cast<unsigned int>(hr));
+        *outDiag = buf;
+    }
+
+    callback->Release();
+    CloseHandle(doneEvent);
+    if (mfStarted && fnShutdown) fnShutdown();
+    if (needCoUninit) CoUninitialize();
+    return active;
+}
+
+bool IsWebcamInUseByOtherApp(std::wstring* outAppName) {
+    std::wstring appName;
+    if (QuerySensorActivityMonitor(true, &appName, nullptr)) {
+        if (outAppName) *outAppName = appName;
+        return true;
+    }
+
+    if (IsConsentDeviceInUseByOtherApp(
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam")) {
+        if (outAppName) *outAppName = L"Aplikasi Lain";
+        return true;
+    }
+    return false;
 }
 
 bool IsMicrophoneInUseByOtherApp() {

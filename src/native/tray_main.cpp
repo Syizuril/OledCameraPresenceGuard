@@ -228,9 +228,12 @@ void ScheduleNextTick(AppState& app, UINT delayMs) {
 }
 
 bool EvaluatePassivePresenceGuards(AppState& app, std::wstring& outReason) {
-    if (app.settings.skipWhenOtherAppUsesCamera && IsWebcamInUseByOtherApp()) {
-        outReason = L"Kamera dipakai app lain";
-        return true;
+    if (app.settings.skipWhenOtherAppUsesCamera) {
+        std::wstring busyApp;
+        if (IsWebcamInUseByOtherApp(&busyApp)) {
+            outReason = busyApp.empty() ? L"Kamera dipakai app lain" : (L"Kamera dipakai: " + busyApp);
+            return true;
+        }
     }
 
     if (app.settings.enableMicActivityGuard) {
@@ -471,12 +474,28 @@ void OnTimerTick(AppState& app) {
                 return;
             }
 
+            if (app.settings.enableLiveDimmer && idleSec >= app.settings.dimmerIdleSeconds) {
+                std::wstring guardReason;
+                if (EvaluatePassivePresenceGuards(app, guardReason)) {
+                    app.consecutiveAbsent = 0;
+                    app.dimmer->Show(app.settings.dimmerOpacityPercent);
+                    app.stageEnteredTick = now;
+                    app.nextPollTick = now + 3000ULL;
+                    SetGuardState(app, GuardState::OledDimmer, L"OLED Dimmer (" + guardReason + L")");
+                    ScheduleNextTick(app, 250);
+                    return;
+                }
+            }
+
             if (app.scanner->IsRunning() && (now - app.lastActiveEnteredTick) >= 15000ULL) {
                 app.scanner->Stop();
                 TrimWorkingSet();
             }
 
-            double remainingMs = (std::max)(0.0, (app.settings.idleBeforeCheckSeconds - idleSec) * 1000.0);
+            int nextWakeSec = app.settings.enableLiveDimmer
+                ? (std::min)(app.settings.idleBeforeCheckSeconds, app.settings.dimmerIdleSeconds)
+                : app.settings.idleBeforeCheckSeconds;
+            double remainingMs = (std::max)(0.0, (nextWakeSec - idleSec) * 1000.0);
             UINT delayMs = static_cast<UINT>(std::clamp(static_cast<int>(remainingMs * 0.5), 1000, 10000));
             ScheduleNextTick(app, delayMs);
             break;
@@ -874,14 +893,6 @@ int RunNativeOptionsTest(HINSTANCE hInstance, const std::wstring& logPath) {
         << ", ExStyle=0x" << std::hex << exStyle << std::dec << "\n";
     if (!visibleOnShow || !layered || !clickThrough || visibleAfterHide) exitCode = 14;
 
-    // 5. End-to-end ScannerClient pipe check
-    ScannerClient client(GetExeDirectory() + L"\\OledPresenceScanner.exe");
-    ScanResult scanRes;
-    bool pipeOk = client.RunScan(scanRes);
-    bool runningDuringScan = client.IsRunning();
-    client.Stop();
-    bool stoppedCleanly = !client.IsRunning();
-
     auto w2u = [](const std::wstring& w) {
         if (w.empty()) return std::string();
         int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
@@ -889,6 +900,21 @@ int RunNativeOptionsTest(HINSTANCE hInstance, const std::wstring& logPath) {
         WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), len, nullptr, nullptr);
         return s;
     };
+
+    std::wstring sensorApp;
+    std::string sensorDiag;
+    bool sensorIdleActive = QuerySensorActivityMonitor(true, &sensorApp, &sensorDiag);
+    oss << "[SensorMonitor Idle] Active=" << (sensorIdleActive ? "True" : "False")
+        << ", App=" << (sensorApp.empty() ? "None" : w2u(sensorApp))
+        << ", Diag=" << sensorDiag << "\n";
+
+    // 5. End-to-end ScannerClient pipe check
+    ScannerClient client(GetExeDirectory() + L"\\OledPresenceScanner.exe");
+    ScanResult scanRes;
+    bool pipeOk = client.RunScan(scanRes);
+    bool runningDuringScan = client.IsRunning();
+    client.Stop();
+    bool stoppedCleanly = !client.IsRunning();
 
     oss << "[ScannerClient Pipe] PipeOk=" << (pipeOk ? "True" : "False")
         << ", RunningDuringScan=" << (runningDuringScan ? "True" : "False")
@@ -917,6 +943,30 @@ int RunNativeOptionsTest(HINSTANCE hInstance, const std::wstring& logPath) {
 
 }  // namespace
 
+int RunProbeSensorCli(const std::wstring& logPath) {
+    std::wstring app;
+    std::string diag;
+    bool activeAll = QuerySensorActivityMonitor(false, &app, &diag);
+    auto w2u = [](const std::wstring& w) {
+        if (w.empty()) return std::string();
+        int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+        std::string s(static_cast<size_t>(len), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), len, nullptr, nullptr);
+        return s;
+    };
+
+    std::ostringstream oss;
+    oss << "SensorActive=" << (activeAll ? "True" : "False")
+        << ", App=" << (app.empty() ? "None" : w2u(app))
+        << ", Diag=" << diag << "\n";
+    if (!logPath.empty()) {
+        std::ofstream ofs(logPath, std::ios::binary | std::ios::trunc);
+        std::string txt = oss.str();
+        ofs.write(txt.data(), static_cast<std::streamsize>(txt.size()));
+    }
+    return activeAll ? 0 : 1;
+}
+
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -928,6 +978,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
         }
         int code = RunNativeOptionsTest(hInstance, logPath);
+        LocalFree(argv);
+        return code;
+    }
+    if (argv && argc > 1 && _wcsicmp(argv[1], L"--probe-sensor") == 0) {
+        std::wstring logPath;
+        for (int i = 2; i < argc - 1; ++i) {
+            if (_wcsicmp(argv[i], L"--log") == 0) {
+                logPath = argv[i + 1];
+            }
+        }
+        int code = RunProbeSensorCli(logPath);
         LocalFree(argv);
         return code;
     }
