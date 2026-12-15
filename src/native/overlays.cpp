@@ -183,6 +183,7 @@ void DimmerManager::Show(int opacityPercent) {
             if (IsWindow(hwnd)) {
                 SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
                 SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
         }
         return;
@@ -210,6 +211,8 @@ void DimmerManager::Show(int opacityPercent) {
             windows_.push_back(hwnd);
             ShowWindow(hwnd, SW_SHOWNA);
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(hwnd, nullptr, TRUE);
+            UpdateWindow(hwnd);
         }
     }
 
@@ -227,12 +230,24 @@ void DimmerManager::Hide() {
 }
 
 LRESULT CALLBACK DimmerManager::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_ERASEBKGND) {
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        if (hdc) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        }
+        return 1;
+    }
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
         FillRect(hdc, &ps.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
         EndPaint(hwnd, &ps);
         return 0;
+    }
+    if (msg == WM_NCHITTEST) {
+        return HTTRANSPARENT;
     }
     if (msg == WM_MOUSEACTIVATE) {
         return MA_NOACTIVATE;

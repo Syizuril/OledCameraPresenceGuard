@@ -49,6 +49,8 @@ public sealed class SettingsForm : Form
     private readonly TrackBar _dimmerOpacityTrack;
     private readonly Label _dimmerOpacityValueLbl;
     private readonly NumericUpDown _dimmerIdleNum;
+    private readonly Button _saveBtn;
+    private readonly Button _cancelBtn;
 
     private List<CameraInfo> _cameras = [];
 
@@ -199,46 +201,49 @@ public sealed class SettingsForm : Form
         _tabControl.TabPages.Add(tabDetect);
         _tabControl.TabPages.Add(tabAlt);
 
-        var bottomPanel = new Panel
+        var bottomPanel = new TableLayoutPanel
         {
             Dock = DockStyle.Bottom,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 3,
+            RowCount = 1,
             BackColor = Color.FromArgb(26, 28, 35),
-            Padding = new Padding(14, 10, 14, 10)
+            Padding = new Padding(14, 10, 14, 10),
+            Margin = new Padding(0)
         };
+        bottomPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        bottomPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bottomPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bottomPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        var bottomButtons = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Right,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            WrapContents = false,
-            Margin = new Padding(0),
-            Padding = new Padding(0)
-        };
+        _saveBtn = CreateButton("Simpan", Color.FromArgb(37, 99, 235));
+        _saveBtn.Anchor = AnchorStyles.Right;
+        _saveBtn.Margin = new Padding(0, 0, 10, 0);
+        _saveBtn.Click += OnSaveClicked;
 
-        var saveBtn = CreateButton("Simpan", Color.FromArgb(37, 99, 235));
-        saveBtn.Margin = new Padding(0, 0, 10, 0);
-        saveBtn.Click += OnSaveClicked;
-
-        var cancelBtn = CreateButton("Batal", Color.FromArgb(42, 46, 56));
-        cancelBtn.Margin = new Padding(0);
-        cancelBtn.Click += (_, _) =>
+        _cancelBtn = CreateButton("Batal", Color.FromArgb(42, 46, 56));
+        _cancelBtn.Anchor = AnchorStyles.Right;
+        _cancelBtn.Margin = new Padding(0);
+        _cancelBtn.Click += (_, _) =>
         {
             DialogResult = DialogResult.Cancel;
             Close();
         };
 
-        bottomButtons.Controls.Add(saveBtn);
-        bottomButtons.Controls.Add(cancelBtn);
-        bottomPanel.Controls.Add(bottomButtons);
+        bottomPanel.Controls.Add(_saveBtn, 1, 0);
+        bottomPanel.Controls.Add(_cancelBtn, 2, 0);
+
+        AcceptButton = _saveBtn;
+        CancelButton = _cancelBtn;
 
         Controls.Add(_tabControl);
         Controls.Add(bottomPanel);
     }
 
     public TabControl TabsForLayoutCheck => _tabControl;
+    public Button SaveButtonForLayoutCheck => _saveBtn;
+    public Button CancelButtonForLayoutCheck => _cancelBtn;
 
     protected override async void OnShown(EventArgs e)
     {

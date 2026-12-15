@@ -46,8 +46,20 @@ enum MenuCmd : UINT {
     kCmdSettings = 1007,
     kCmdStartWithWin = 1008,
     kCmdOpenConfig = 1009,
-    kCmdExit = 1010
+    kCmdExit = 1010,
+    kCmdDimmerNow = 1011
 };
+
+void EnablePerMonitorDpiAwareness() {
+    using FnSetProcessDpiAwarenessContext = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32) return;
+    auto fn = reinterpret_cast<FnSetProcessDpiAwarenessContext>(
+        GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+    if (fn) {
+        fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
 
 std::wstring GetExePath() {
     wchar_t buf[MAX_PATH] = {};
@@ -146,6 +158,7 @@ struct AppState {
     HANDLE previewProcess = nullptr;
     bool scanInFlight = false;
     bool scanForWakeSleep = false;
+    bool manualDimmerTest = false;
 
     std::wstring cameraName = L"Insta360 Link 2 (Native)";
     std::wstring lastCheckSummary = L"Menunggu idle...";
@@ -449,8 +462,11 @@ void OnTimerTick(AppState& app) {
         return;
     }
 
+    int activeWakeSec = app.settings.enableLiveDimmer
+        ? (std::min)(app.settings.idleBeforeCheckSeconds, app.settings.dimmerIdleSeconds)
+        : app.settings.idleBeforeCheckSeconds;
     uint64_t idleMs = (app.state == GuardState::Active)
-        ? GetEffectiveIdleMs(app.settings.idleBeforeCheckSeconds)
+        ? GetEffectiveIdleMs(activeWakeSec)
         : GetEffectiveIdleMs();
     double idleSec = idleMs / 1000.0;
 
@@ -536,6 +552,24 @@ void OnTimerTick(AppState& app) {
         }
 
         case GuardState::OledDimmer: {
+            if (app.manualDimmerTest) {
+                ULONGLONG elapsed = now - app.stageEnteredTick;
+                if (elapsed > 1500ULL && idleSec < 1.2) {
+                    app.manualDimmerTest = false;
+                    app.dimmer->Hide();
+                    app.consecutiveAbsent = 0;
+                    SetGuardState(app, GuardState::Active, L"Test Dimmer selesai — aktivitas pengguna");
+                    ScheduleNextTick(app, 1000);
+                    return;
+                }
+                if (now >= app.nextPollTick) {
+                    app.dimmer->Show(app.settings.dimmerOpacityPercent);
+                    app.nextPollTick = now + 3000ULL;
+                }
+                ScheduleNextTick(app, 250);
+                return;
+            }
+
             if (idleSec < 1.2) {
                 app.dimmer->Hide();
                 app.consecutiveAbsent = 0;
@@ -658,6 +692,7 @@ void ShowTrayContextMenu(AppState& app) {
     AppendMenuW(menu, MF_STRING, kCmdPause30Min, L"Jeda 30 Menit");
     AppendMenuW(menu, MF_STRING, kCmdTestCamera, L"Test Kamera & Deteksi...");
     AppendMenuW(menu, MF_STRING, kCmdBlackoutNow, L"Blackout Layar Sekarang");
+    AppendMenuW(menu, MF_STRING, kCmdDimmerNow, L"Test OLED Dimmer Sekarang");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdSettings, L"Pengaturan...");
     UINT startFlags = MF_STRING | (AppSettings::IsStartWithWindowsEnabled() ? MF_CHECKED : MF_UNCHECKED);
@@ -682,6 +717,7 @@ void ShowTrayContextMenu(AppState& app) {
                 ScheduleNextTick(app, 1000);
             } else {
                 app.hasTimedPause = false;
+                app.manualDimmerTest = false;
                 app.consecutiveAbsent = 0;
                 app.blackout->Hide();
                 app.dimmer->Hide();
@@ -692,6 +728,7 @@ void ShowTrayContextMenu(AppState& app) {
 
         case kCmdPause30Min:
             app.hasTimedPause = true;
+            app.manualDimmerTest = false;
             app.pauseUntilTick = GetTickCount64() + 30ULL * 60ULL * 1000ULL;
             app.consecutiveAbsent = 0;
             app.blackout->Hide();
@@ -710,6 +747,7 @@ void ShowTrayContextMenu(AppState& app) {
                 app.previewSuspended = false;
             }
             app.hasTimedPause = false;
+            app.manualDimmerTest = false;
             app.dimmer->Hide();
             app.consecutiveAbsent = app.settings.consecutiveAbsentToBlackout;
             app.stageEnteredTick = GetTickCount64();
@@ -724,6 +762,21 @@ void ShowTrayContextMenu(AppState& app) {
                 SetGuardState(app, GuardState::MonitorSleep, L"Monitor sleep manual diaktifkan");
                 ScheduleNextTick(app, 350);
             }
+            break;
+
+        case kCmdDimmerNow:
+            if (app.previewSuspended && !IsPreviewProcessStillAlive(app)) {
+                app.previewSuspended = false;
+            }
+            app.hasTimedPause = false;
+            app.manualDimmerTest = true;
+            app.blackout->Hide();
+            app.consecutiveAbsent = 0;
+            app.dimmer->Show(app.settings.dimmerOpacityPercent);
+            app.stageEnteredTick = GetTickCount64();
+            app.nextPollTick = app.stageEnteredTick + 3000ULL;
+            SetGuardState(app, GuardState::OledDimmer, L"Test OLED Dimmer (gerakkan mouse/keyboard untuk keluar)");
+            ScheduleNextTick(app, 250);
             break;
 
         case kCmdSettings:
@@ -761,12 +814,21 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     if (msg == g_app->msgReloadSettings && g_app->msgReloadSettings != 0) {
         g_app->settings = AppSettings::Load();
         g_app->scanner->ReloadSettings();
-        if (!g_app->settings.enableLiveDimmer && g_app->state == GuardState::OledDimmer) {
-            g_app->dimmer->Hide();
-            SetGuardState(*g_app, GuardState::IdleMonitoring, L"OLED Dimmer dimatikan");
+        if (g_app->state == GuardState::OledDimmer && !g_app->manualDimmerTest) {
+            if (!g_app->settings.enableLiveDimmer) {
+                g_app->dimmer->Hide();
+                SetGuardState(*g_app, GuardState::IdleMonitoring, L"OLED Dimmer dimatikan");
+            } else {
+                g_app->dimmer->Show(g_app->settings.dimmerOpacityPercent);
+                UpdateTrayIcon(*g_app);
+            }
         } else {
+            if (g_app->state == GuardState::Active) {
+                g_app->lastCheckSummary = L"Pengaturan diperbarui";
+            }
             UpdateTrayIcon(*g_app);
         }
+        ScheduleNextTick(*g_app, 500);
         return 0;
     }
 
@@ -774,6 +836,7 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         bool suspend = (wParam != 0);
         g_app->previewSuspended = suspend;
         if (suspend) {
+            g_app->manualDimmerTest = false;
             g_app->dimmer->Hide();
             g_app->blackout->Hide();
             g_app->scanner->Stop();
@@ -1000,6 +1063,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
+    EnablePerMonitorDpiAwareness();
     EnableEfficiencyMode();
 
     AppState app;

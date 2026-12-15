@@ -43,6 +43,19 @@ internal static class Program
             return RunAllOptionsTest(logPath);
         }
 
+        if (args.Length > 0 && string.Equals(args[0], "--test-settings-layout", StringComparison.OrdinalIgnoreCase))
+        {
+            string? logPath = null;
+            for (int i = 1; i < args.Length - 1; i++)
+            {
+                if (string.Equals(args[i], "--log", StringComparison.OrdinalIgnoreCase))
+                {
+                    logPath = args[i + 1];
+                }
+            }
+            return RunSettingsLayoutTest(logPath);
+        }
+
         if (args.Length > 1 && string.Equals(args[0], "--test-image", StringComparison.OrdinalIgnoreCase))
         {
             string imagePath = args[1];
@@ -211,26 +224,9 @@ internal static class Program
             // 5. SettingsForm High-DPI Layout Audit (off-screen)
             using var detector = new PresenceDetector();
             using var controller = new PresenceController(hostForm, defaults, detector);
-            using var settingsForm = new SettingsForm(controller)
-            {
-                StartPosition = FormStartPosition.Manual,
-                Location = new Point(-20000, -20000),
-                ShowInTaskbar = false
-            };
-            settingsForm.Show();
-            var layoutIssues = new List<string>();
-            TabControl tabs = settingsForm.TabsForLayoutCheck;
-            for (int t = 0; t < tabs.TabPages.Count; t++)
-            {
-                tabs.SelectedIndex = t;
-                TabPage page = tabs.TabPages[t];
-                page.PerformLayout();
-                Application.DoEvents();
-                AuditContainerLayout(page, page.Text, layoutIssues);
-            }
-            settingsForm.Close();
-
-            Log($"[SettingsForm Layout Audit] Tabs={tabs.TabPages.Count}, Issues={layoutIssues.Count}");
+            var layoutIssues = AuditSettingsFormOffscreen(controller, out string btnSummary);
+            Log(btnSummary);
+            Log($"[SettingsForm Layout Audit] Issues={layoutIssues.Count}");
             foreach (string issue in layoutIssues)
             {
                 Log("  ISSUE: " + issue);
@@ -259,6 +255,126 @@ internal static class Program
         }
 
         return exitCode;
+    }
+
+    private static int RunSettingsLayoutTest(string? logPath)
+    {
+        var log = new StringBuilder();
+        void Log(string line)
+        {
+            log.AppendLine(line);
+            try { Console.WriteLine(line); } catch { }
+        }
+
+        int exitCode = 0;
+        try
+        {
+            Log("=== OledPresenceGuard Settings Layout Audit (Offscreen, No Camera) ===");
+            ApplicationConfiguration.Initialize();
+            using var hostForm = new Form
+            {
+                ShowInTaskbar = false,
+                StartPosition = FormStartPosition.Manual,
+                Location = new Point(-20000, -20000),
+                Size = new Size(100, 100),
+                Opacity = 0
+            };
+            hostForm.CreateControl();
+            _ = hostForm.Handle;
+
+            var settings = AppSettings.Load();
+            using var detector = new PresenceDetector();
+            using var controller = new PresenceController(hostForm, settings, detector);
+            var issues = AuditSettingsFormOffscreen(controller, out string btnSummary);
+            Log(btnSummary);
+            Log($"[SettingsForm Layout Audit] Issues={issues.Count}");
+            foreach (string issue in issues)
+            {
+                Log("  ISSUE: " + issue);
+            }
+            if (issues.Count > 0)
+            {
+                exitCode = 14;
+            }
+            Log($"=== Settings Layout Audit Finished (ExitCode={exitCode}) ===");
+        }
+        catch (Exception ex)
+        {
+            Log($"FATAL: {ex}");
+            exitCode = 1;
+        }
+
+        if (!string.IsNullOrWhiteSpace(logPath))
+        {
+            string? dir = Path.GetDirectoryName(logPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            File.WriteAllText(logPath, log.ToString(), Encoding.UTF8);
+        }
+
+        return exitCode;
+    }
+
+    private static List<string> AuditSettingsFormOffscreen(PresenceController controller, out string buttonSummary)
+    {
+        var layoutIssues = new List<string>();
+        using var settingsForm = new SettingsForm(controller)
+        {
+            StartPosition = FormStartPosition.Manual,
+            Location = new Point(-20000, -20000),
+            ShowInTaskbar = false
+        };
+        settingsForm.Show();
+        settingsForm.PerformLayout();
+        Application.DoEvents();
+
+        TabControl tabs = settingsForm.TabsForLayoutCheck;
+        for (int t = 0; t < tabs.TabPages.Count; t++)
+        {
+            tabs.SelectedIndex = t;
+            TabPage page = tabs.TabPages[t];
+            page.PerformLayout();
+            Application.DoEvents();
+            AuditContainerLayout(page, page.Text, layoutIssues);
+        }
+
+        static Rectangle BoundsInForm(Form form, Control ctrl)
+        {
+            Point topLeft = form.PointToClient(ctrl.PointToScreen(Point.Empty));
+            return new Rectangle(topLeft, ctrl.Size);
+        }
+
+        void ValidateBottomButton(Button btn, string name)
+        {
+            Control? parent = btn.Parent;
+            Rectangle btnInForm = BoundsInForm(settingsForm, btn);
+            Rectangle clientRect = settingsForm.ClientRectangle;
+
+            if (!btn.Visible)
+                layoutIssues.Add($"{name} is not Visible");
+            if (btn.Width < 50 || btn.Height < 24)
+                layoutIssues.Add($"{name} size too small: {btn.Size}");
+            if (parent == null || parent.Height < 36)
+                layoutIssues.Add($"{name} parent height too small: {(parent?.Height ?? 0)}");
+            if (!clientRect.Contains(btnInForm))
+                layoutIssues.Add($"{name} bounds {btnInForm} outside Form.ClientRectangle {clientRect}");
+            if (btnInForm.IntersectsWith(tabs.Bounds))
+                layoutIssues.Add($"{name} bounds {btnInForm} overlaps TabControl {tabs.Bounds}");
+        }
+
+        Button saveBtn = settingsForm.SaveButtonForLayoutCheck;
+        Button cancelBtn = settingsForm.CancelButtonForLayoutCheck;
+        ValidateBottomButton(saveBtn, "SaveBtn");
+        ValidateBottomButton(cancelBtn, "CancelBtn");
+
+        Rectangle saveInForm = BoundsInForm(settingsForm, saveBtn);
+        Rectangle cancelInForm = BoundsInForm(settingsForm, cancelBtn);
+        buttonSummary = $"[BottomButtons] Tabs={tabs.TabPages.Count}, ParentH={saveBtn.Parent?.Height ?? 0}, SaveBtn={saveInForm} (Visible={saveBtn.Visible}), CancelBtn={cancelInForm} (Visible={cancelBtn.Visible}), ClientRect={settingsForm.ClientRectangle}";
+
+        settingsForm.Close();
+        return layoutIssues;
     }
 
     private static void AuditContainerLayout(Control container, string path, List<string> issues)
