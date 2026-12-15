@@ -727,7 +727,8 @@ public sealed class LiveCameraPreviewSession : IAsyncDisposable
             {
                 _onError($"Gagal memulai kamera preview: {status}");
             }
-            else if (Volatile.Read(ref _settings).AutoCenterGimbalOnCheck)
+            else if (Volatile.Read(ref _settings).AutoCenterGimbalOnCheck &&
+                     !NativeMethods.IsAnyWhitelistedProcessRunning("Insta360 Link Controller"))
             {
                 _ = Task.Run(async () =>
                 {
@@ -737,7 +738,7 @@ public sealed class LiveCameraPreviewSession : IAsyncDisposable
                         if (_disposed || _capture == null) return;
                         AppSettings s = Volatile.Read(ref _settings);
                         GimbalInfo g = CameraService.TryReadGimbal(_capture, s);
-                        if (g.Supported && (Math.Abs(g.PanDeg - s.DeskCenterPanDeg) > 4.0 || Math.Abs(g.TiltDeg - s.DeskCenterTiltDeg) > 4.0))
+                        if (g.Supported && !g.WithinMonitorRange)
                         {
                             CameraService.TrySetGimbal(_capture, s.DeskCenterPanDeg, s.DeskCenterTiltDeg);
                         }

@@ -56,10 +56,10 @@ echo [2/3] Building OledPresenceScanner.exe ^(Native Media Foundation + ONNX^)..
 cl /nologo /O2 /MT /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 ^
   /I"%ORT_INC%" ^
   /Fo"%OBJDIR%\\" ^
-  "%~dp0scanner_main.cpp" "%~dp0settings.cpp" "%~dp0os_signals.cpp" ^
+  "%~dp0scanner_main.cpp" "%~dp0insta360_xu.cpp" "%~dp0settings.cpp" "%~dp0os_signals.cpp" ^
   /Fe"%OUTDIR%\OledPresenceScanner.exe" ^
   /link /SUBSYSTEM:CONSOLE ^
-  ole32.lib oleaut32.lib uuid.lib advapi32.lib user32.lib shell32.lib ^
+  ole32.lib oleaut32.lib uuid.lib advapi32.lib user32.lib shell32.lib ksuser.lib ^
   mf.lib mfplat.lib mfreadwrite.lib mfuuid.lib strmiids.lib windowscodecs.lib "%ORT_LIB%"
 if errorlevel 1 exit /b 1
 

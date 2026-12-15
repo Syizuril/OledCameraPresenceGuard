@@ -11,6 +11,7 @@
 
 #include <onnxruntime_c_api.h>
 
+#include "insta360_xu.h"
 #include "os_signals.h"
 #include "settings.h"
 
@@ -1036,6 +1037,29 @@ bool SetGimbal(IAMCameraControl* camCtrl, double panDeg, double tiltDeg) {
     return okPan || okTilt;
 }
 
+bool ReadZoom(IAMCameraControl* camCtrl, double& outZoom) {
+    outZoom = 100.0;
+    if (!camCtrl) return false;
+    long zMin = 0, zMax = 0, zStep = 0, zDef = 0, zFlags = 0, zCur = 0;
+    if (FAILED(camCtrl->GetRange(CameraControl_Zoom, &zMin, &zMax, &zStep, &zDef, &zFlags))) return false;
+    long curFlags = 0;
+    if (FAILED(camCtrl->Get(CameraControl_Zoom, &zCur, &curFlags))) return false;
+    outZoom = static_cast<double>(zCur);
+    return true;
+}
+
+bool SetZoom(IAMCameraControl* camCtrl, double targetZoom) {
+    if (!camCtrl) return false;
+    long mn = 0, mx = 0, step = 0, def = 0, flags = 0;
+    if (FAILED(camCtrl->GetRange(CameraControl_Zoom, &mn, &mx, &step, &def, &flags))) return false;
+    long val = std::clamp(static_cast<long>(std::llround(targetZoom)), mn, mx);
+    if (step > 0) {
+        val = ((val - mn + step / 2) / step) * step + mn;
+        val = std::clamp(val, mn, mx);
+    }
+    return SUCCEEDED(camCtrl->Set(CameraControl_Zoom, val, CameraControl_Flags_Manual));
+}
+
 std::string FourccToString(const GUID& subtype) {
     if (subtype == MFVideoFormat_NV12) return "NV12";
     if (subtype == MFVideoFormat_YUY2) return "YUY2";
@@ -1164,47 +1188,125 @@ bool ExtractRgb32Frame(IMFSample* sample, UINT32 w, UINT32 h, std::vector<uint8_
     return ok;
 }
 
-GimbalInfo RecenterAndSettleGimbal(IAMCameraControl* camCtrl, IMFSourceReader* reader, const AppSettings& settings) {
-    GimbalInfo gimbal = ReadGimbal(camCtrl, settings);
-    if (!gimbal.supported || !settings.autoCenterGimbalOnCheck) {
-        return gimbal;
-    }
-
-    // Never override gimbal when Insta360 Link Controller (e.g. DeskView) or another app is active
-    if (IsAnyWhitelistedProcessRunning(L"Insta360 Link Controller") || IsWebcamInUseByOtherApp()) {
-        return gimbal;
-    }
-
-    // Wake stream by pulling 1 initial sample or waiting 250ms for firmware restore
+void PullAndDiscardSample(IMFSourceReader* reader) {
+    if (!reader) return;
     DWORD streamIdx = 0, flags = 0;
     LONGLONG ts = 0;
-    IMFSample* warmupSample = nullptr;
-    if (SUCCEEDED(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, &warmupSample)) && warmupSample) {
-        warmupSample->Release();
+    IMFSample* sample = nullptr;
+    if (SUCCEEDED(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, &sample)) && sample) {
+        sample->Release();
     }
-    Sleep(250);
+}
+
+void WarmupStream(IMFSourceReader* reader, int durationMs) {
+    if (!reader || durationMs <= 0) return;
+    ULONGLONG start = GetTickCount64();
+    while ((GetTickCount64() - start) < static_cast<ULONGLONG>(durationMs)) {
+        PullAndDiscardSample(reader);
+        Sleep(50);
+    }
+}
+
+bool EnsureNormalVideoMode(IMFMediaSource* source, IMFSourceReader* reader, IAMCameraControl* camCtrl, std::string* outDiag = nullptr) {
+    if (!insta360::SwitchInsta360ToNormalMode(source, outDiag)) {
+        return false;
+    }
+    ULONGLONG start = GetTickCount64();
+    int consecutiveNormal = 0;
+    bool confirmed = false;
+    while ((GetTickCount64() - start) < 2200ULL) {
+        PullAndDiscardSample(reader);
+        Sleep(150);
+        uint8_t checkMode = insta360::kVideoModeTransitioning;
+        if (insta360::GetInsta360VideoMode(source, checkMode) && checkMode == insta360::kVideoModeNormal) {
+            ++consecutiveNormal;
+        } else {
+            consecutiveNormal = 0;
+        }
+        if ((GetTickCount64() - start) >= 1100ULL && consecutiveNormal >= 3) {
+            confirmed = true;
+            break;
+        }
+    }
+    SetZoom(camCtrl, 100.0);
+    return confirmed;
+}
+
+GimbalInfo SettleGimbalToTarget(IAMCameraControl* camCtrl, IMFSourceReader* reader, const AppSettings& settings,
+                                 double targetPanDeg, double targetTiltDeg, int maxWaitMs) {
+    GimbalInfo gimbal = ReadGimbal(camCtrl, settings);
+    if (!gimbal.supported) return gimbal;
 
     int consecutiveSettled = 0;
     bool initialIssued = false;
 
-    for (int elapsed = 0; elapsed <= 1350; elapsed += 150) {
+    for (int elapsed = 0; elapsed <= maxWaitMs; elapsed += 150) {
         gimbal = ReadGimbal(camCtrl, settings);
-        bool settled = std::fabs(gimbal.panDeg - settings.deskCenterPanDeg) <= 4.0 &&
-                       std::fabs(gimbal.tiltDeg - settings.deskCenterTiltDeg) <= 4.0;
+        bool settled = std::fabs(gimbal.panDeg - targetPanDeg) <= 4.0 &&
+                       std::fabs(gimbal.tiltDeg - targetTiltDeg) <= 4.0;
         if (settled) {
             ++consecutiveSettled;
             if (consecutiveSettled >= 2) break;
         } else {
             consecutiveSettled = 0;
             if (!initialIssued || elapsed == 450 || elapsed == 900) {
-                SetGimbal(camCtrl, settings.deskCenterPanDeg, settings.deskCenterTiltDeg);
+                SetGimbal(camCtrl, targetPanDeg, targetTiltDeg);
                 initialIssued = true;
             }
         }
+        PullAndDiscardSample(reader);
         Sleep(150);
     }
 
     return ReadGimbal(camCtrl, settings);
+}
+
+void EvaluateFrames(IMFSourceReader* reader, UINT32 w, UINT32 h, NativeDetector& detector, const AppSettings& settings,
+                    int maxWindowMs, int maxFrames, std::vector<uint8_t>& frameBuf, DetectionResult& outRes, bool& outGotFrame) {
+    ULONGLONG startTick = GetTickCount64();
+    ULONGLONG lastInferTick = 0;
+    int framesEvaluated = 0;
+    bool phaseGotFrame = false;
+    DetectionResult phaseRes{};
+
+    while ((GetTickCount64() - startTick) <= static_cast<ULONGLONG>(maxWindowMs)) {
+        DWORD streamIdx = 0, flags = 0;
+        LONGLONG ts = 0;
+        IMFSample* sample = nullptr;
+        HRESULT hrSample = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, &sample);
+        if (FAILED(hrSample)) break;
+        if (!sample) {
+            Sleep(20);
+            continue;
+        }
+
+        ULONGLONG now = GetTickCount64();
+        if (lastInferTick != 0 && (now - lastInferTick) < 180) {
+            sample->Release();
+            continue;
+        }
+
+        bool copied = ExtractRgb32Frame(sample, w, h, frameBuf);
+        sample->Release();
+        if (!copied) continue;
+
+        double luma = ComputeMeanLuma(frameBuf.data(), static_cast<int>(w), static_cast<int>(h), static_cast<int>(w) * 4);
+        if (luma < 5.0 && (now - startTick) < 1100) {
+            continue;
+        }
+
+        lastInferTick = now;
+        phaseRes = detector.DetectFromBgra32(frameBuf.data(), static_cast<int>(w), static_cast<int>(h), static_cast<int>(w) * 4, settings);
+        phaseGotFrame = true;
+        outGotFrame = true;
+        outRes = phaseRes;
+        ++framesEvaluated;
+
+        if (phaseRes.present || framesEvaluated >= maxFrames) {
+            break;
+        }
+    }
+    (void)phaseGotFrame;
 }
 
 CameraCheckOutcome CheckPresenceOnce(const CameraDevice& cam, NativeDetector& detector, const AppSettings& settings) {
@@ -1254,7 +1356,39 @@ CameraCheckOutcome CheckPresenceOnce(const CameraDevice& cam, NativeDetector& de
         return outcome;
     }
 
-    GimbalInfo gimbal = RecenterAndSettleGimbal(camCtrl, reader, settings);
+    // Wake stream and let firmware restore complete before reading gimbal or XU mode
+    PullAndDiscardSample(reader);
+    Sleep(250);
+
+    GimbalInfo gimbal = ReadGimbal(camCtrl, settings);
+    uint8_t curMode = 0;
+    bool hasXu = insta360::GetInsta360VideoMode(source, curMode);
+    bool controllerOrOtherActive = IsAnyWhitelistedProcessRunning(L"Insta360 Link Controller") || IsWebcamInUseByOtherApp();
+
+    double initialPanDeg = gimbal.panDeg;
+    double initialTiltDeg = gimbal.tiltDeg;
+
+    if ((hasXu && insta360::IsNonFaceVideoMode(curMode)) || (gimbal.supported && !gimbal.withinMonitorRange)) {
+        if (settings.autoCenterGimbalOnCheck && !controllerOrOtherActive) {
+            if (hasXu && insta360::IsNonFaceVideoMode(curMode)) {
+                EnsureNormalVideoMode(source, reader, camCtrl);
+            }
+            SetZoom(camCtrl, 100.0);
+            gimbal = SettleGimbalToTarget(camCtrl, reader, settings, settings.deskCenterPanDeg, settings.deskCenterTiltDeg, 1350);
+
+            // Re-check VideoMode after stream has warmed up (~1s) because firmware can restore DeskView late after wake
+            uint8_t postWakeMode = 0;
+            if (insta360::GetInsta360VideoMode(source, postWakeMode) && insta360::IsNonFaceVideoMode(postWakeMode)) {
+                EnsureNormalVideoMode(source, reader, camCtrl);
+                gimbal = SettleGimbalToTarget(camCtrl, reader, settings, settings.deskCenterPanDeg, settings.deskCenterTiltDeg, 1350);
+            }
+
+            initialPanDeg = gimbal.panDeg;
+            initialTiltDeg = gimbal.tiltDeg;
+        }
+        gimbal = ReadGimbal(camCtrl, settings);
+    }
+
     outcome.gimbal = gimbal;
     if (gimbal.supported && settings.enableGimbalRangeGuard && !gimbal.withinMonitorRange) {
         reader->Release();
@@ -1268,45 +1402,40 @@ CameraCheckOutcome CheckPresenceOnce(const CameraDevice& cam, NativeDetector& de
     }
 
     std::vector<uint8_t> frameBuf;
-    ULONGLONG startTick = GetTickCount64();
-    ULONGLONG lastInferTick = 0;
-    int framesEvaluated = 0;
     bool gotFrame = false;
     DetectionResult lastRes{};
 
-    while ((GetTickCount64() - startTick) <= static_cast<ULONGLONG>(settings.captureWindowMs)) {
-        DWORD streamIdx = 0, flags = 0;
-        LONGLONG ts = 0;
-        IMFSample* sample = nullptr;
-        HRESULT hrSample = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, &sample);
-        if (FAILED(hrSample)) break;
-        if (!sample) {
-            Sleep(20);
-            continue;
+    // Step 1: Evaluate where the gimbal is currently pointing inside monitor range (keeps relax/slouch tilt!)
+    EvaluateFrames(reader, w, h, detector, settings, settings.captureWindowMs, 5, frameBuf, lastRes, gotFrame);
+
+    // If absent, check if firmware restored a non-face VideoMode (e.g. DeskView) after stream warmup
+    if (!lastRes.present && settings.autoCenterGimbalOnCheck && !controllerOrOtherActive) {
+        uint8_t lateMode = 0;
+        if (insta360::GetInsta360VideoMode(source, lateMode) && insta360::IsNonFaceVideoMode(lateMode)) {
+            EnsureNormalVideoMode(source, reader, camCtrl);
+            gimbal = SettleGimbalToTarget(camCtrl, reader, settings, settings.deskCenterPanDeg, settings.deskCenterTiltDeg, 1200);
+            initialPanDeg = gimbal.panDeg;
+            initialTiltDeg = gimbal.tiltDeg;
+            EvaluateFrames(reader, w, h, detector, settings, 1200, 3, frameBuf, lastRes, gotFrame);
         }
+    }
 
-        ULONGLONG now = GetTickCount64();
-        if (lastInferTick != 0 && (now - lastInferTick) < 180) {
-            sample->Release();
-            continue;
+    // Step 2: If no face found and we started off-center (>6 deg from deskCenter), check calibrated center
+    if (!lastRes.present && gimbal.supported && settings.autoCenterGimbalOnCheck && !controllerOrOtherActive) {
+        if (std::fabs(initialPanDeg - settings.deskCenterPanDeg) > 6.0 ||
+            std::fabs(initialTiltDeg - settings.deskCenterTiltDeg) > 6.0) {
+            gimbal = SettleGimbalToTarget(camCtrl, reader, settings, settings.deskCenterPanDeg, settings.deskCenterTiltDeg, 1200);
+            EvaluateFrames(reader, w, h, detector, settings, 1200, 3, frameBuf, lastRes, gotFrame);
         }
+    }
 
-        bool copied = ExtractRgb32Frame(sample, w, h, frameBuf);
-        sample->Release();
-        if (!copied) continue;
-
-        double luma = ComputeMeanLuma(frameBuf.data(), static_cast<int>(w), static_cast<int>(h), static_cast<int>(w) * 4);
-        if (luma < 5.0 && (now - startTick) < 1100) {
-            continue;
-        }
-
-        lastInferTick = now;
-        lastRes = detector.DetectFromBgra32(frameBuf.data(), static_cast<int>(w), static_cast<int>(h), static_cast<int>(w) * 4, settings);
-        gotFrame = true;
-        ++framesEvaluated;
-
-        if (lastRes.present || framesEvaluated >= 5) {
-            break;
+    // Step 3: Relax / Lendotan downward peek if still absent and we didn't already scan near relaxTilt
+    if (!lastRes.present && gimbal.supported && settings.autoCenterGimbalOnCheck && !controllerOrOtherActive) {
+        double relaxTiltDeg = (std::max)(gimbal.tiltMinDeg, settings.deskCenterTiltDeg - 18.0);
+        if (std::fabs(relaxTiltDeg - settings.deskCenterTiltDeg) <= settings.maxTiltDeviationDeg &&
+            initialTiltDeg > relaxTiltDeg + 6.0) {
+            gimbal = SettleGimbalToTarget(camCtrl, reader, settings, settings.deskCenterPanDeg, relaxTiltDeg, 750);
+            EvaluateFrames(reader, w, h, detector, settings, 1200, 3, frameBuf, lastRes, gotFrame);
         }
     }
 
@@ -1332,6 +1461,51 @@ CameraCheckOutcome CheckPresenceOnce(const CameraDevice& cam, NativeDetector& de
     outcome.success = true;
     outcome.result = lastRes;
     return outcome;
+}
+
+bool SaveBgraToPngWic(const std::wstring& path, const uint8_t* bgra, int w, int h) {
+    if (!bgra || w <= 0 || h <= 0) return false;
+    IWICImagingFactory* factory = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory),
+                                reinterpret_cast<void**>(&factory))) || !factory) {
+        return false;
+    }
+
+    IWICStream* stream = nullptr;
+    IWICBitmapEncoder* encoder = nullptr;
+    IWICBitmapFrameEncode* frame = nullptr;
+    bool ok = false;
+
+    do {
+        if (FAILED(factory->CreateStream(&stream)) || !stream) break;
+        if (FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))) break;
+        if (FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) || !encoder) break;
+        if (FAILED(encoder->Initialize(stream, WICBitmapEncoderNoCache))) break;
+        if (FAILED(encoder->CreateNewFrame(&frame, nullptr)) || !frame) break;
+        if (FAILED(frame->Initialize(nullptr))) break;
+        if (FAILED(frame->SetSize(static_cast<UINT>(w), static_cast<UINT>(h)))) break;
+
+        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+        if (FAILED(frame->SetPixelFormat(&fmt))) break;
+
+        std::vector<uint8_t> opaque(bgra, bgra + static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+        for (size_t i = 3; i < opaque.size(); i += 4) {
+            opaque[i] = 255;
+        }
+
+        UINT stride = static_cast<UINT>(w) * 4;
+        UINT bufSize = stride * static_cast<UINT>(h);
+        if (FAILED(frame->WritePixels(static_cast<UINT>(h), stride, bufSize, opaque.data()))) break;
+        if (FAILED(frame->Commit())) break;
+        if (FAILED(encoder->Commit())) break;
+        ok = true;
+    } while (false);
+
+    if (frame) frame->Release();
+    if (encoder) encoder->Release();
+    if (stream) stream->Release();
+    factory->Release();
+    return ok;
 }
 
 bool LoadImageAsBgra32Wic(const std::wstring& path, bool cropPreview, int& outW, int& outH, std::vector<uint8_t>& outBgra) {
@@ -1485,6 +1659,252 @@ int RunSelfTest() {
     return out.success ? 0 : 3;
 }
 
+int RunProbeXu() {
+    AppSettings settings = AppSettings::Load();
+    std::vector<CameraDevice> cams = EnumerateCameras();
+    int idx = PickCameraIndex(cams, settings.preferredCameraId);
+    if (idx < 0) {
+        std::cerr << "No camera found\n";
+        return 1;
+    }
+    if (IsWebcamInUseByOtherApp()) {
+        std::cerr << "Camera in use by another app\n";
+        return 2;
+    }
+
+    IMFMediaSource* source = OpenMediaSourceById(cams[static_cast<size_t>(idx)].id);
+    if (!source) {
+        std::cerr << "Failed to open media source\n";
+        return 3;
+    }
+
+    IAMCameraControl* camCtrl = nullptr;
+    source->QueryInterface(__uuidof(IAMCameraControl), reinterpret_cast<void**>(&camCtrl));
+
+    IMFAttributes* attrs = nullptr;
+    IMFSourceReader* reader = nullptr;
+    if (SUCCEEDED(MFCreateAttributes(&attrs, 1)) && attrs) {
+        attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    }
+    if (SUCCEEDED(MFCreateSourceReaderFromMediaSource(source, attrs, &reader)) && reader) {
+        UINT32 w = 0, h = 0;
+        std::string fmt;
+        ConfigureLowestValidFormat(reader, w, h, fmt);
+        WarmupStream(reader, 1100);
+    }
+    if (attrs) attrs->Release();
+
+    uint8_t mode = 0;
+    unsigned long modeSize = 0;
+    std::string modeDiag;
+    bool xuOk = insta360::GetInsta360VideoMode(source, mode, &modeSize, &modeDiag);
+
+    uint16_t extBits = 0;
+    std::string extDiag;
+    bool extOk = insta360::GetInsta360ExtendFuncBits(source, extBits, &extDiag);
+
+    std::string statusDiag;
+    bool statusOk = insta360::GetInsta360DeviceStatus(source, &statusDiag);
+
+    GimbalInfo gimbal = ReadGimbal(camCtrl, settings);
+    double zoom = 100.0;
+    ReadZoom(camCtrl, zoom);
+
+    char hexBuf[8];
+    std::snprintf(hexBuf, sizeof(hexBuf), "0x%02X", static_cast<unsigned int>(mode));
+    std::cout << "Cam=" << WideToUtf8(cams[static_cast<size_t>(idx)].name)
+              << ", XuOk=" << (xuOk ? "True" : "False")
+              << ", VideoMode=" << hexBuf << " (" << insta360::VideoModeName(mode) << ")"
+              << ", VideoModeSize=" << modeSize
+              << ", Pan=" << gimbal.panDeg
+              << ", Tilt=" << gimbal.tiltDeg
+              << ", Zoom=" << zoom
+              << ", WithinRange=" << (gimbal.withinMonitorRange ? "True" : "False") << "\n"
+              << "  ModeDiag=" << modeDiag << "\n"
+              << "  ExtendFuncBits(0x1b)=" << (extOk ? extDiag : ("err: " + extDiag)) << "\n"
+              << "  DevStatus(0x0b)=" << (statusOk ? statusDiag : ("err: " + statusDiag)) << "\n";
+
+    if (reader) reader->Release();
+    if (camCtrl) camCtrl->Release();
+    source->Shutdown();
+    source->Release();
+    return xuOk ? 0 : 4;
+}
+
+int RunFixOrientation() {
+    AppSettings settings = AppSettings::Load();
+    std::vector<CameraDevice> cams = EnumerateCameras();
+    int idx = PickCameraIndex(cams, settings.preferredCameraId);
+    if (idx < 0) {
+        std::cerr << "No camera found\n";
+        return 1;
+    }
+    if (IsWebcamInUseByOtherApp()) {
+        std::cerr << "Camera in use by another app\n";
+        return 2;
+    }
+
+    IMFMediaSource* source = OpenMediaSourceById(cams[static_cast<size_t>(idx)].id);
+    if (!source) {
+        std::cerr << "Failed to open media source\n";
+        return 3;
+    }
+
+    IAMCameraControl* camCtrl = nullptr;
+    source->QueryInterface(__uuidof(IAMCameraControl), reinterpret_cast<void**>(&camCtrl));
+
+    IMFAttributes* attrs = nullptr;
+    IMFSourceReader* reader = nullptr;
+    if (SUCCEEDED(MFCreateAttributes(&attrs, 1)) && attrs) {
+        attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    }
+    if (SUCCEEDED(MFCreateSourceReaderFromMediaSource(source, attrs, &reader)) && reader) {
+        UINT32 w = 0, h = 0;
+        std::string fmt;
+        ConfigureLowestValidFormat(reader, w, h, fmt);
+        WarmupStream(reader, 1100);
+    }
+    if (attrs) attrs->Release();
+
+    uint16_t extBefore = 0;
+    std::string extBeforeDiag;
+    insta360::GetInsta360ExtendFuncBits(source, extBefore, &extBeforeDiag);
+    uint8_t modeBefore = 0;
+    std::string modeBeforeDiag;
+    insta360::GetInsta360VideoMode(source, modeBefore, nullptr, &modeBeforeDiag);
+    GimbalInfo gBefore = ReadGimbal(camCtrl, settings);
+    double zoomBefore = 100.0;
+    ReadZoom(camCtrl, zoomBefore);
+
+    std::cout << "[Before Fix] VideoMode=" << static_cast<int>(modeBefore) << " (" << insta360::VideoModeName(modeBefore) << ")"
+              << ", Pan=" << gBefore.panDeg << ", Tilt=" << gBefore.tiltDeg << ", Zoom=" << zoomBefore
+              << ", ExtendFunc=" << extBeforeDiag << "\n  ModeDiag=" << modeBeforeDiag << "\n";
+
+    if ((extBefore & (insta360::kExtendFuncVerticalMirror | insta360::kExtendFuncHorizontalMirror)) != 0) {
+        std::string mirrorDiag;
+        bool okMirror = insta360::SetInsta360MirrorFlags(source, false, false, &mirrorDiag);
+        std::cout << "[Clear Mirror Flags] Ok=" << (okMirror ? "True" : "False") << " (" << mirrorDiag << ")\n";
+        PullAndDiscardSample(reader);
+        Sleep(200);
+    }
+
+    std::string modeSetDiag;
+    bool confirmedNormal = EnsureNormalVideoMode(source, reader, camCtrl, &modeSetDiag);
+    std::cout << "[Switch Normal Mode] SetDiag=" << modeSetDiag << ", ConfirmedNormal=" << (confirmedNormal ? "True" : "False") << "\n";
+
+    SetZoom(camCtrl, 100.0);
+    GimbalInfo gAfter = SettleGimbalToTarget(camCtrl, reader, settings, settings.deskCenterPanDeg, settings.deskCenterTiltDeg, 1350);
+
+    uint16_t extAfter = 0;
+    std::string extAfterDiag;
+    insta360::GetInsta360ExtendFuncBits(source, extAfter, &extAfterDiag);
+    uint8_t modeAfter = 0;
+    std::string modeAfterDiag;
+    insta360::GetInsta360VideoMode(source, modeAfter, nullptr, &modeAfterDiag);
+    double zoomAfter = 100.0;
+    ReadZoom(camCtrl, zoomAfter);
+
+    std::cout << "[After Fix] VideoMode=" << static_cast<int>(modeAfter) << " (" << insta360::VideoModeName(modeAfter) << ")"
+              << ", Pan=" << gAfter.panDeg << ", Tilt=" << gAfter.tiltDeg << ", Zoom=" << zoomAfter
+              << ", ExtendFunc=" << extAfterDiag << "\n  ModeDiag=" << modeAfterDiag << "\n";
+
+    if (reader) reader->Release();
+    if (camCtrl) camCtrl->Release();
+    source->Shutdown();
+    source->Release();
+    return 0;
+}
+
+int RunCaptureVerify(const std::wstring& outPath) {
+    AppSettings settings = AppSettings::Load();
+    std::vector<CameraDevice> cams = EnumerateCameras();
+    int idx = PickCameraIndex(cams, settings.preferredCameraId);
+    if (idx < 0) {
+        std::cerr << "No camera found\n";
+        return 1;
+    }
+    if (IsWebcamInUseByOtherApp()) {
+        std::cerr << "Camera in use by another app\n";
+        return 2;
+    }
+
+    IMFMediaSource* source = OpenMediaSourceById(cams[static_cast<size_t>(idx)].id);
+    if (!source) {
+        std::cerr << "Failed to open media source\n";
+        return 3;
+    }
+
+    IAMCameraControl* camCtrl = nullptr;
+    source->QueryInterface(__uuidof(IAMCameraControl), reinterpret_cast<void**>(&camCtrl));
+
+    IMFAttributes* attrs = nullptr;
+    IMFSourceReader* reader = nullptr;
+    if (SUCCEEDED(MFCreateAttributes(&attrs, 1)) && attrs) {
+        attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    }
+    HRESULT hr = MFCreateSourceReaderFromMediaSource(source, attrs, &reader);
+    if (attrs) attrs->Release();
+    if (FAILED(hr) || !reader) {
+        if (camCtrl) camCtrl->Release();
+        source->Shutdown();
+        source->Release();
+        return 4;
+    }
+
+    UINT32 w = 0, h = 0;
+    std::string fmt;
+    if (!ConfigureLowestValidFormat(reader, w, h, fmt)) {
+        reader->Release();
+        if (camCtrl) camCtrl->Release();
+        source->Shutdown();
+        source->Release();
+        return 5;
+    }
+
+    // Wake and warm up for 1100ms so firmware completes any mode restore before capture
+    WarmupStream(reader, 1100);
+    GimbalInfo gimbal = ReadGimbal(camCtrl, settings);
+    if (gimbal.supported && !gimbal.withinMonitorRange) {
+        gimbal = SettleGimbalToTarget(camCtrl, reader, settings, settings.deskCenterPanDeg, settings.deskCenterTiltDeg, 1350);
+    }
+
+    std::vector<uint8_t> frameBuf;
+    bool saved = false;
+    double luma = 0.0;
+    ULONGLONG start = GetTickCount64();
+    while ((GetTickCount64() - start) < 3000) {
+        DWORD streamIdx = 0, flags = 0;
+        LONGLONG ts = 0;
+        IMFSample* sample = nullptr;
+        if (FAILED(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, &sample))) break;
+        if (!sample) {
+            Sleep(20);
+            continue;
+        }
+        bool copied = ExtractRgb32Frame(sample, w, h, frameBuf);
+        sample->Release();
+        if (!copied) continue;
+
+        luma = ComputeMeanLuma(frameBuf.data(), static_cast<int>(w), static_cast<int>(h), static_cast<int>(w) * 4);
+        if (luma < 5.0 && (GetTickCount64() - start) < 1100) {
+            continue;
+        }
+        saved = SaveBgraToPngWic(outPath, frameBuf.data(), static_cast<int>(w), static_cast<int>(h));
+        if (saved) break;
+    }
+
+    gimbal = ReadGimbal(camCtrl, settings);
+    std::cout << "[CaptureVerify] Saved=" << (saved ? "True" : "False")
+              << ", Format=" << fmt << ", Luma=" << luma
+              << ", Pan=" << gimbal.panDeg << ", Tilt=" << gimbal.tiltDeg << "\n";
+
+    reader->Release();
+    if (camCtrl) camCtrl->Release();
+    source->Shutdown();
+    source->Release();
+    return saved ? 0 : 6;
+}
+
 int RunHoldCameraTest(int holdMs) {
     AppSettings settings = AppSettings::Load();
     std::vector<CameraDevice> cams = EnumerateCameras();
@@ -1599,6 +2019,12 @@ int wmain(int argc, wchar_t** argv) {
         exitCode = RunDaemon();
     } else if (argc > 1 && _wcsicmp(argv[1], L"--self-test") == 0) {
         exitCode = RunSelfTest();
+    } else if (argc > 1 && _wcsicmp(argv[1], L"--probe-xu") == 0) {
+        exitCode = RunProbeXu();
+    } else if (argc > 1 && _wcsicmp(argv[1], L"--fix-orientation") == 0) {
+        exitCode = RunFixOrientation();
+    } else if (argc > 2 && _wcsicmp(argv[1], L"--capture-verify") == 0) {
+        exitCode = RunCaptureVerify(argv[2]);
     } else if (argc > 2 && _wcsicmp(argv[1], L"--hold-camera-test") == 0) {
         int holdMs = _wtoi(argv[2]);
         if (holdMs < 500) holdMs = 3000;
